@@ -97,9 +97,8 @@ class Base(DeclarativeBase):
 
 class Item(Base):
     __tablename__ = "items"
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    sku: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
-    qty: Mapped[int] = mapped_column(Integer, nullable=False)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    success_failure: Mapped[bool] = mapped_column(nullable=False)
 
 async def get_session() -> AsyncSession:
     async with SessionLocal() as session:
@@ -176,44 +175,16 @@ def async_err(e: E) -> AsyncResult[T, E]:
 # 2) ドメイン：入出力スキーマ
 # =========================
 class CreateItemReq(BaseModel):
-    sku: str
-    qty: int
-    @field_validator("sku")
-    @classmethod
-    def sku_not_blank(cls, v: str) -> str:
-        if not v or not v.strip():
-            raise ValueError("sku is blank")
-        return v.strip()
-    @field_validator("qty")
-    @classmethod
-    def qty_non_negative(cls, v: int) -> int:
-        if v < 0:
-            raise ValueError("qty must be >= 0")
-        return v
+    id: int
+    success_failure: bool
 
 class UpdateItemReq(BaseModel):
-    sku: Optional[str] = None
-    qty: Optional[int] = None
-    @field_validator("sku")
-    @classmethod
-    def sku_trim(cls, v: Optional[str]) -> Optional[str]:
-        if v is None: return v
-        s = v.strip()
-        if not s:
-            raise ValueError("sku is blank")
-        return s
-    @field_validator("qty")
-    @classmethod
-    def qty_non_negative_opt(cls, v: Optional[int]) -> Optional[int]:
-        if v is None: return v
-        if v < 0:
-            raise ValueError("qty must be >= 0")
-        return v
+    id: Optional[int] = None
+    success_failure: Optional[bool] = None
 
 class ItemRes(BaseModel):
     id: int
-    sku: str
-    qty: int
+    success_failure: bool
 
 # =========================
 # 3) ドメインエラー型（共通文字列に最終集約）
@@ -257,30 +228,36 @@ def step_async(name: str, afn: Callable[[T], Awaitable[Result[U, E]]], errmap: C
 # 4) ステップ関数（線路の駅）
 # =========================
 def validate_create(req: CreateItemReq) -> Result[CreateItemReq, ValidationErr]:
-    sku = req.sku.upper()
-    if len(sku) > 20:       return Err(ValidationErr("sku too long (<=20)"))
-    if not sku.isalnum():   return Err(ValidationErr("sku must be alnum"))
-    return Ok(CreateItemReq(sku=sku, qty=req.qty))
+    if req.id <= 0:
+        return Err(ValidationErr("id must be > 0"))
+    return Ok(req)
 
 @dataclass(frozen=True)
-class NewItem: sku: str; qty: int
+class NewItem: 
+    id: int
+    success_failure: bool
 
 def transform_create(req: CreateItemReq) -> Result[NewItem, TransformErr]:
-    if req.qty % 2 != 0:    return Err(TransformErr("qty must be even"))
-    return Ok(NewItem(sku=req.sku, qty=req.qty))
+    if not req.success_failure:
+        return Err(TransformErr("business rule failed: success_failure must be true"))
+    return Ok(NewItem(id=req.id, success_failure=req.success_failure))
 
 async def persist_create(new_item: NewItem, session: AsyncSession) -> Result[Item, PersistErr]:
     try:
-        exists = await session.scalar(select(Item).where(Item.sku == new_item.sku))
-        if exists:          return Err(PersistErr("sku already exists"))
-        row = Item(sku=new_item.sku, qty=new_item.qty)
-        session.add(row); await session.commit(); await session.refresh(row)
+        exists = await session.get(Item, new_item.id)
+        if exists:
+            return Err(PersistErr("id already exists"))
+        row = Item(id=new_item.id, success_failure=new_item.success_failure)
+        session.add(row)
+        await session.commit()
+        await session.refresh(row)
         return Ok(row)
     except Exception as ex:
-        await session.rollback(); return Err(PersistErr(f"db error: {ex!r}"))
+        await session.rollback()
+        return Err(PersistErr(f"db error: {ex!r}"))
 
 def to_response(row: Item) -> Result[ItemRes, str]:
-    return Ok(ItemRes(id=row.id, sku=row.sku, qty=row.qty))
+    return Ok(ItemRes(id=row.id, success_failure=row.success_failure))
 
 # --- 共通: id 検証/取得 ---
 def validate_id(item_id: int) -> Result[int, ValidationErr]:
@@ -294,48 +271,44 @@ async def fetch_existing(item_id: int, session: AsyncSession) -> Result[Item, Pe
 @dataclass(frozen=True)
 class UpdatePlan:
     id: int
-    new_sku: Optional[str]
-    new_qty: Optional[int]
+    new_success_failure: Optional[bool]
 
 def validate_update(req: UpdateItemReq) -> Result[UpdateItemReq, ValidationErr]:
-    # 各フィールド個別ルール（存在する場合のみチェック）
-    if req.sku is not None:
-        up = req.sku.upper()
-        if len(up) > 20:     return Err(ValidationErr("sku too long (<=20)"))
-        if not up.isalnum(): return Err(ValidationErr("sku must be alnum"))
-        req = UpdateItemReq(sku=up, qty=req.qty)
+    if req.id is not None and req.id <= 0:
+        return Err(ValidationErr("id must be > 0"))
     return Ok(req)
 
 def transform_update(item_id: int, req: UpdateItemReq) -> Result[UpdatePlan, TransformErr]:
-    if req.qty is not None and (req.qty % 2 != 0):
-        return Err(TransformErr("qty must be even"))
-    return Ok(UpdatePlan(id=item_id, new_sku=req.sku, new_qty=req.qty))
+    if req.success_failure is not None and not req.success_failure:
+        return Err(TransformErr("business rule failed: success_failure must be true"))
+    return Ok(UpdatePlan(id=item_id, new_success_failure=req.success_failure))
 
 async def persist_update(plan: UpdatePlan, session: AsyncSession) -> Result[Item, PersistErr]:
     try:
         row = await session.get(Item, plan.id)
-        if not row: return Err(PersistErr("not found"))
-        # sku変更なら一意チェック
-        if plan.new_sku and plan.new_sku != row.sku:
-            dup = await session.scalar(select(Item).where(Item.sku == plan.new_sku))
-            if dup: return Err(PersistErr("sku already exists"))
-            row.sku = plan.new_sku
-        if plan.new_qty is not None:
-            row.qty = plan.new_qty
-        await session.commit(); await session.refresh(row)
+        if not row:
+            return Err(PersistErr("not found"))
+        if plan.new_success_failure is not None:
+            row.success_failure = plan.new_success_failure
+        await session.commit()
+        await session.refresh(row)
         return Ok(row)
     except Exception as ex:
-        await session.rollback(); return Err(PersistErr(f"db error: {ex!r}"))
+        await session.rollback()
+        return Err(PersistErr(f"db error: {ex!r}"))
 
 # --- 削除 ---
 async def persist_delete(item_id: int, session: AsyncSession) -> Result[None, PersistErr]:
     try:
         row = await session.get(Item, item_id)
-        if not row: return Err(PersistErr("not found"))
-        await session.delete(row); await session.commit()
+        if not row:
+            return Err(PersistErr("not found"))
+        await session.delete(row)
+        await session.commit()
         return Ok(None)
     except Exception as ex:
-        await session.rollback(); return Err(PersistErr(f"db error: {ex!r}"))
+        await session.rollback()
+        return Err(PersistErr(f"db error: {ex!r}"))
 
 # =========================
 # 5) パイプライン（ROP）
@@ -394,14 +367,14 @@ async def health():
 @app.get("/items", response_model=List[ItemRes])
 async def list_items(session: AsyncSession = Depends(get_session)):
     rows = (await session.execute(select(Item))).scalars().all()
-    return [ItemRes(id=r.id, sku=r.sku, qty=r.qty) for r in rows]
+    return [ItemRes(id=r.id, success_failure=r.success_failure) for r in rows]
 
 @app.get("/items/{item_id}", response_model=ItemRes)
 async def get_item(item_id: int, session: AsyncSession = Depends(get_session)):
     row = await session.get(Item, item_id)
     if not row:
         raise HTTPException(status_code=404, detail="not found")
-    return ItemRes(id=row.id, sku=row.sku, qty=row.qty)
+    return ItemRes(id=row.id, success_failure=row.success_failure)
 
 @app.post("/items", response_model=ItemRes)
 async def create_item(req: CreateItemReq, session: AsyncSession = Depends(get_session)):

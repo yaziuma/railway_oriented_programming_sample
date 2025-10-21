@@ -12,8 +12,8 @@ Python / FastAPI 上で実装したサンプルです。
 
 | 機能 | 内容 |
 |------|------|
-| POST `/items` | 新規登録（SKU重複や偶数チェックなどの業務ルール含む） |
-| PUT `/items/{id}` | 既存データの更新（SKU重複チェック、偶数制約） |
+| POST `/items` | 新規登録（ID重複や業務ルールチェック含む） |
+| PUT `/items/{id}` | 既存データの更新（業務ルール制約） |
 | DELETE `/items/{id}` | データ削除（存在しない場合は404） |
 | GET `/items` | 登録済みデータの一覧 |
 | GET `/items/{id}` | ID指定での単一取得 |
@@ -35,7 +35,6 @@ Python / FastAPI 上で実装したサンプルです。
 ## 🧱 構成
 
 ```
-
 app.py                  # メインアプリケーション
 └── ROP（鉄道指向）構造
 ├─ validate()        # 検証ステップ
@@ -44,8 +43,7 @@ app.py                  # メインアプリケーション
 ├─ to_response()     # 出力変換ステップ
 └─ pipeline_*()      # 線路の結合
 └── RailTracer           # 線路AAの描画・保存・/traces出力
-
-````
+```
 
 ---
 
@@ -62,13 +60,40 @@ uv sync
 
 # 開発サーバ起動
 uvicorn app:app --reload
-````
+```
 
 起動後、Swagger UI にアクセス：
 
 ```
 http://127.0.0.1:8000/docs
 ```
+
+---
+
+## 📝 入力データ仕様
+
+このサンプルでは、シンプルな入力値で鉄道指向プログラミングの概念を理解しやすくしています。
+
+### 入力フィールド
+
+| フィールド | 型 | 説明 |
+|-----------|---|------|
+| `id` | int | アイテムID（正の整数のみ有効、重複不可） |
+| `success_failure` | bool | 業務ルールフラグ（trueのみ成功扱い。あくまでサンプル） |
+
+### 入力例
+
+```json
+{
+  "id": 1,
+  "success_failure": true
+}
+```
+
+### バリデーション・変換ルール
+
+- **ID**: 1以上の正の整数（0以下は失敗）
+- **業務ルール**: `success_failure`がtrueの場合のみ成功（falseは業務ルール違反で失敗）
 
 ---
 
@@ -79,13 +104,13 @@ http://127.0.0.1:8000/docs
 ```bash
 curl -sS -X POST localhost:8000/items \
   -H "content-type: application/json" \
-  -d '{"sku":"abc123","qty":10}'
+  -d '{"id":1,"success_failure":true}'
 ```
 
 結果:
 
 ```json
-{"id":1,"sku":"ABC123","qty":10}
+{"id":1,"success_failure":true}
 ```
 
 ログ:
@@ -99,26 +124,26 @@ curl -sS -X POST localhost:8000/items \
 
 ---
 
-### ❌ PUT 失敗（qtyが奇数）
+### ❌ POST 失敗（success_failureがfalse）
 
 ```bash
-curl -sS -X PUT localhost:8000/items/1 \
+curl -sS -X POST localhost:8000/items \
   -H "content-type: application/json" \
-  -d '{"qty":21}'
+  -d '{"id":2,"success_failure":false}'
 ```
 
 結果:
 
 ```json
-{"detail":"transform failed: qty must be even"}
+{"detail":"transform failed: business rule failed: success_failure must be true"}
 ```
 
 ログ:
 
 ```
-[7d12b1f4] 🚦 START PUT /items/1
-[7d12b1f4]  ┌─ validate_id ── exists ── validate ── transform
-[7d12b1f4]  ├─ ✔ ── ✔ ── ✔ ── ✘ transform failed: qty must be even
+[7d12b1f4] 🚦 START POST /items
+[7d12b1f4]  ┌─ validate ── transform
+[7d12b1f4]  ├─ ✔ ── ✘ transform failed: business rule failed: success_failure must be true
 [7d12b1f4]  └─ [FAIL] (5.1ms)
 ```
 
@@ -144,6 +169,21 @@ curl -sS -X DELETE localhost:8000/items/999
 [bc5f772b]  ├─ ✔ ── ✘ persist failed: not found
 [bc5f772b]  └─ [FAIL] (3.7ms)
 ```
+
+---
+
+## 🚦 レール載り替わり条件
+
+### バリデーション失敗
+- **ID検証**: `id <= 0`
+
+### 変換（Transform）失敗  
+- **業務ルール**: `success_failure = false`
+
+### 永続化（Persist）失敗
+- **重複エラー**: ID既存（作成時）
+- **存在しないID**: 更新・削除対象が見つからない
+- **DB例外**: SQLエラー、接続エラー等
 
 ---
 
@@ -254,4 +294,3 @@ Request →  │ validate()  │───✔───┐
 ## 📜 ライセンス
 
 MIT License
-
