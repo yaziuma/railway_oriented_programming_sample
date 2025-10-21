@@ -6,6 +6,46 @@ from pydantic import BaseModel, field_validator
 from sqlalchemy import String, Integer, select
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+import logging, time
+from uuid import uuid4
+
+logging.basicConfig(level=logging.INFO, format="%(message)s")
+
+class RailTracer:
+    def __init__(self, route: str):
+        self.rid = str(uuid4())[:8]
+        self.route = route
+        self.steps: list[tuple[str, str, str]] = []  # (name, "ok"/"err", msg)
+        self.t0 = time.time()
+
+    def start(self):
+        logging.info(f"[{self.rid}] 🚦 START {self.route}")
+
+    def ok(self, name: str):
+        self.steps.append((name, "ok", ""))
+
+    def err(self, name: str, msg: str):
+        self.steps.append((name, "err", msg))
+
+    def render(self):
+        names = [n for (n, _, _) in self.steps]
+        line = " ┌─ " + " ── ".join(names)
+        marks = []
+        stopped = False
+        for (n, st, msg) in self.steps:
+            if st == "ok":
+                marks.append("✔")
+            else:
+                marks.append(f"✘ {msg}")
+                stopped = True
+                break
+        mark_line = " ├─ " + " ── ".join(marks)
+        end = "SUCCESS" if not stopped and self.steps and self.steps[-1][1] == "ok" else "FAIL"
+        dur = f"{(time.time()-self.t0)*1000:.1f}ms"
+        tail = f" └─ [{end}] ({dur})"
+        logging.info(f"[{self.rid}] {line}")
+        logging.info(f"[{self.rid}] {mark_line}")
+        logging.info(f"[{self.rid}] {tail}")
 
 # =========================
 # 0) インフラ（DBセットアップ）
@@ -149,11 +189,31 @@ class TransformErr: msg: str
 class PersistErr: msg: str
 
 # 同期Result→AsyncResultブリッジ
-def step_sync(fn: Callable[[T], Result[U, E]], errmap: Callable[[E], str]):
+def step_sync(name: str, fn: Callable[[T], Result[U, E]], errmap: Callable[[E], str], tr: RailTracer):
     def _inner(x: T) -> AsyncResult[U, str]:
         r = fn(x)
-        if r.is_ok(): return async_ok(r.value)
-        else:         return async_err(errmap(r.error))
+        if r.is_ok():
+            tr.ok(name)
+            return async_ok(r.value)
+        else:
+            msg = errmap(r.error)
+            tr.err(name, msg)
+            return async_err(msg)
+    return _inner
+
+# 非同期版ブリッジ
+def step_async(name: str, afn: Callable[[T], Awaitable[Result[U, E]]], errmap: Callable[[E], str], tr: RailTracer):
+    def _inner(x: T) -> AsyncResult[U, str]:
+        async def _coro():
+            r = await afn(x)
+            if r.is_ok():
+                tr.ok(name)
+                return Ok(r.value)
+            else:
+                msg = errmap(r.error)
+                tr.err(name, msg)
+                return Err(msg)
+        return AsyncResult(_coro())
     return _inner
 
 # =========================
@@ -243,14 +303,14 @@ async def persist_delete(item_id: int, session: AsyncSession) -> Result[None, Pe
 # =========================
 # 5) パイプライン（ROP）
 # =========================
-def pipeline_create(req: CreateItemReq, session: AsyncSession) -> AsyncResult[ItemRes, str]:
+def pipeline_create(req: CreateItemReq, session: AsyncSession, tr: RailTracer) -> AsyncResult[ItemRes, str]:
+    tr.start()
     return (
         async_ok(req)
-        .and_then(step_sync(validate_create,  lambda e: f"validation failed: {e.msg}"))
-        .and_then(step_sync(transform_create, lambda e: f"transform failed: {e.msg}"))
-        .and_then(lambda new_item: AsyncResult(persist_create(new_item, session))
-                  .map_err(lambda e: f"persist failed: {e.msg}"))
-        .and_then(step_sync(to_response,     lambda e: f"response convert failed: {e}"))
+        .and_then(step_sync("validate",  validate_create,  lambda e: f"validation failed: {e.msg}", tr))
+        .and_then(step_sync("transform", transform_create, lambda e: f"transform failed: {e.msg}", tr))
+        .and_then(step_async("persist",  lambda new: persist_create(new, session), lambda e: f"persist failed: {e.msg}", tr))
+        .and_then(step_sync("response",  to_response,      lambda e: f"response convert failed: {e}", tr))
     )
 
 @dataclass(frozen=True)
@@ -258,28 +318,26 @@ class UpdateCtx:
     item_id: int
     req: UpdateItemReq
 
-def pipeline_update(item_id: int, req: UpdateItemReq, session: AsyncSession) -> AsyncResult[ItemRes, str]:
+def pipeline_update(item_id: int, req: UpdateItemReq, session: AsyncSession, tr: RailTracer) -> AsyncResult[ItemRes, str]:
+    tr.start()
     return (
         async_ok(item_id)
-        .and_then(step_sync(validate_id, lambda e: f"validation failed: {e.msg}"))
-        .and_then(lambda valid_id: AsyncResult(fetch_existing(valid_id, session))
-                  .map_err(lambda e: f"persist failed: {e.msg}")
-                  .map(lambda _row: valid_id))  # 既存存在チェックだけして id を流す
-        .and_then(lambda valid_id: async_ok(UpdateCtx(valid_id, req)))
-        .and_then(step_sync(lambda c: validate_update(c.req), lambda e: f"validation failed: {e.msg}"))
+        .and_then(step_sync("validate_id", validate_id, lambda e: f"validation failed: {e.msg}", tr))
+        .and_then(step_async("exists",     lambda _id: fetch_existing(_id, session), lambda e: f"persist failed: {e.msg}", tr))
+        .and_then(lambda _row_ok: async_ok(UpdateCtx(item_id, req)))   # 既存チェック済なのでidを流す
+        .and_then(step_sync("validate",    lambda c: validate_update(c.req), lambda e: f"validation failed: {e.msg}", tr))
         .and_then(lambda vreq: async_ok(UpdateCtx(item_id, vreq)))
-        .and_then(step_sync(lambda c: transform_update(c.item_id, c.req), lambda e: f"transform failed: {e.msg}"))
-        .and_then(lambda plan: AsyncResult(persist_update(plan, session))
-                  .map_err(lambda e: f"persist failed: {e.msg}"))
-        .and_then(step_sync(to_response, lambda e: f"response convert failed: {e}"))
+        .and_then(step_sync("transform",   lambda c: transform_update(c.item_id, c.req), lambda e: f"transform failed: {e.msg}", tr))
+        .and_then(step_async("persist",    lambda plan: persist_update(plan, session),   lambda e: f"persist failed: {e.msg}", tr))
+        .and_then(step_sync("response",    to_response, lambda e: f"response convert failed: {e}", tr))
     )
 
-def pipeline_delete(item_id: int, session: AsyncSession) -> AsyncResult[None, str]:
+def pipeline_delete(item_id: int, session: AsyncSession, tr: RailTracer) -> AsyncResult[None, str]:
+    tr.start()
     return (
         async_ok(item_id)
-        .and_then(step_sync(validate_id, lambda e: f"validation failed: {e.msg}"))
-        .and_then(lambda valid_id: AsyncResult(persist_delete(valid_id, session))
-                  .map_err(lambda e: f"persist failed: {e.msg}"))
+        .and_then(step_sync("validate_id", validate_id, lambda e: f"validation failed: {e.msg}", tr))
+        .and_then(step_async("delete",     lambda _id: persist_delete(_id, session),     lambda e: f"persist failed: {e.msg}", tr))
     )
 
 # =========================
@@ -310,15 +368,19 @@ async def get_item(item_id: int, session: AsyncSession = Depends(get_session)):
 
 @app.post("/items", response_model=ItemRes)
 async def create_item(req: CreateItemReq, session: AsyncSession = Depends(get_session)):
-    result = await pipeline_create(req, session).run()
+    tr = RailTracer("POST /items")
+    result = await pipeline_create(req, session, tr).run()
+    tr.render()
     if result.is_ok(): return result.value
     msg = result.error
-    status = 422 if ("validation" in msg or "transform" in msg) else (409 if "exists" in msg else (404 if "not found" in msg else 500))
+    status = 422 if ("validation" in msg or "transform" in msg) else (409 if "exists" in msg else 500)
     raise HTTPException(status_code=status, detail=msg)
 
 @app.put("/items/{item_id}", response_model=ItemRes)
 async def update_item(item_id: int, req: UpdateItemReq, session: AsyncSession = Depends(get_session)):
-    result = await pipeline_update(item_id, req, session).run()
+    tr = RailTracer(f"PUT /items/{item_id}")
+    result = await pipeline_update(item_id, req, session, tr).run()
+    tr.render()
     if result.is_ok(): return result.value
     msg = result.error
     status = 422 if ("validation" in msg or "transform" in msg) else (409 if "exists" in msg else (404 if "not found" in msg else 500))
@@ -326,7 +388,9 @@ async def update_item(item_id: int, req: UpdateItemReq, session: AsyncSession = 
 
 @app.delete("/items/{item_id}", status_code=204)
 async def delete_item(item_id: int, session: AsyncSession = Depends(get_session)):
-    result = await pipeline_delete(item_id, session).run()
+    tr = RailTracer(f"DELETE /items/{item_id}")
+    result = await pipeline_delete(item_id, session, tr).run()
+    tr.render()
     if result.is_ok(): return
     msg = result.error
     status = 404 if "not found" in msg else (422 if "validation" in msg else 500)
