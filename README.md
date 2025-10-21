@@ -35,14 +35,16 @@ Python / FastAPI 上で実装したサンプルです。
 ## 🧱 構成
 
 ```
-app.py                  # メインアプリケーション
-└── ROP（鉄道指向）構造
-├─ validate()        # 検証ステップ
-├─ transform()       # 変換ステップ
-├─ persist()         # DB保存/更新/削除ステップ
-├─ to_response()     # 出力変換ステップ
-└─ pipeline_*()      # 線路の結合
-└── RailTracer           # 線路AAの描画・保存・/traces出力
+app.py                  # エントリーポイント
+src/
+├── __init__.py
+├── main.py            # FastAPIアプリケーション
+├── result.py          # Result型・AsyncResult型
+├── schemas.py         # 入出力スキーマ・エラー型
+├── models.py          # SQLAlchemyモデル・DB設定
+├── tracer.py          # 線路トレーサー・ログ出力
+├── steps.py           # ステップ関数（validate/transform/persist）
+└── pipelines.py       # パイプライン（線路の結合）
 ```
 
 ---
@@ -230,6 +232,9 @@ Pythonでは `Result` / `AsyncResult` によって、
 `map`（変換）・`and_then`（連結）・`map_err`（失敗変換）を
 パイプライン的に組み合わせることで、
 「例外を使わない関数的エラーハンドリング」を実現しています。
+
+**詳細説明**: [Railway Oriented Programming詳細資料](docs/railway_oriented_programming.md)  
+**動作フロー図**: [Railway Flow図](docs/railway_flow.md)
 
 ---
 
