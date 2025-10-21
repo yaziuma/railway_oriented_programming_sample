@@ -1,0 +1,257 @@
+# 🚄 FastAPI × 鉄道指向プログラミング（ROP）デモ
+
+このリポジトリは、**Railway Oriented Programming（鉄道指向プログラミング）** の概念を  
+Python / FastAPI 上で実装したサンプルです。  
+データ登録・更新・削除などの API 処理を「線路（成功経路）」と「副線（失敗経路）」に分け、  
+各ステップの成功・失敗を **AA形式の線路図** としてログ出力します。  
+さらに、実行履歴は `/traces` API で Swagger UI からも確認できます。
+
+---
+
+## 🌐 機能概要
+
+| 機能 | 内容 |
+|------|------|
+| POST `/items` | 新規登録（SKU重複や偶数チェックなどの業務ルール含む） |
+| PUT `/items/{id}` | 既存データの更新（SKU重複チェック、偶数制約） |
+| DELETE `/items/{id}` | データ削除（存在しない場合は404） |
+| GET `/items` | 登録済みデータの一覧 |
+| GET `/items/{id}` | ID指定での単一取得 |
+| GET `/traces` | 実行トレース一覧（最新200件、Swaggerから閲覧可） |
+| GET `/traces/{rid}` | 特定リクエストの詳細トレース |
+
+---
+
+## ⚙️ 動作環境
+
+- Python 3.12 以上  
+- FastAPI 0.119 以上  
+- SQLAlchemy 2.0 以上  
+- SQLite + aiosqlite  
+- Uvicorn（開発サーバ）  
+
+---
+
+## 🧱 構成
+
+```
+
+app.py                  # メインアプリケーション
+└── ROP（鉄道指向）構造
+├─ validate()        # 検証ステップ
+├─ transform()       # 変換ステップ
+├─ persist()         # DB保存/更新/削除ステップ
+├─ to_response()     # 出力変換ステップ
+└─ pipeline_*()      # 線路の結合
+└── RailTracer           # 線路AAの描画・保存・/traces出力
+
+````
+
+---
+
+## 🚀 起動方法
+
+```bash
+# 仮想環境作成 & 依存インストール
+uv sync
+
+# 有効化（Linux/Mac）
+. .venv/bin/activate
+# Windows
+.venv\Scripts\activate
+
+# 開発サーバ起動
+uvicorn app:app --reload
+````
+
+起動後、Swagger UI にアクセス：
+
+```
+http://127.0.0.1:8000/docs
+```
+
+---
+
+## 🧪 動作確認例
+
+### ✅ POST 成功
+
+```bash
+curl -sS -X POST localhost:8000/items \
+  -H "content-type: application/json" \
+  -d '{"sku":"abc123","qty":10}'
+```
+
+結果:
+
+```json
+{"id":1,"sku":"ABC123","qty":10}
+```
+
+ログ:
+
+```
+[e92a3af1] 🚦 START POST /items
+[e92a3af1]  ┌─ validate ── transform ── persist ── response
+[e92a3af1]  ├─ ✔ ── ✔ ── ✔ ── ✔
+[e92a3af1]  └─ [SUCCESS] (8.3ms)
+```
+
+---
+
+### ❌ PUT 失敗（qtyが奇数）
+
+```bash
+curl -sS -X PUT localhost:8000/items/1 \
+  -H "content-type: application/json" \
+  -d '{"qty":21}'
+```
+
+結果:
+
+```json
+{"detail":"transform failed: qty must be even"}
+```
+
+ログ:
+
+```
+[7d12b1f4] 🚦 START PUT /items/1
+[7d12b1f4]  ┌─ validate_id ── exists ── validate ── transform
+[7d12b1f4]  ├─ ✔ ── ✔ ── ✔ ── ✘ transform failed: qty must be even
+[7d12b1f4]  └─ [FAIL] (5.1ms)
+```
+
+---
+
+### ❌ DELETE 404（存在しないID）
+
+```bash
+curl -sS -X DELETE localhost:8000/items/999
+```
+
+結果:
+
+```json
+{"detail":"persist failed: not found"}
+```
+
+ログ:
+
+```
+[bc5f772b] 🚦 START DELETE /items/999
+[bc5f772b]  ┌─ validate_id ── delete
+[bc5f772b]  ├─ ✔ ── ✘ persist failed: not found
+[bc5f772b]  └─ [FAIL] (3.7ms)
+```
+
+---
+
+## 🧩 /traces API
+
+### 一覧取得
+
+```bash
+curl -sS localhost:8000/traces | jq '.[0]'
+```
+
+### 絞り込み
+
+```bash
+curl -sS "localhost:8000/traces?route=POST /items&limit=10"
+```
+
+### 個別取得
+
+```bash
+curl -sS localhost:8000/traces/<rid> | jq
+```
+
+Swagger UI では `/traces` および `/traces/{rid}` から直接閲覧可能。
+各トレースには以下が含まれます：
+
+| フィールド         | 説明                        |
+| ------------- | ------------------------- |
+| `rid`         | トレースID                    |
+| `route`       | API名                      |
+| `steps`       | ステップごとの結果 (`ok` or `err`) |
+| `status`      | SUCCESS / FAIL            |
+| `duration_ms` | 所要時間                      |
+| `started_at`  | 実行開始時刻（epoch）             |
+
+---
+
+## 🧠 鉄道指向プログラミングとは
+
+> 処理を「成功線」と「失敗線」に分け、線路を連結させることで
+> 成功時の流れを直感的にし、例外を副線に逃がすスタイル。
+
+Pythonでは `Result` / `AsyncResult` によって、
+`map`（変換）・`and_then`（連結）・`map_err`（失敗変換）を
+パイプライン的に組み合わせることで、
+「例外を使わない関数的エラーハンドリング」を実現しています。
+
+---
+
+## 📊 アーキテクチャ構成図
+
+```
+           ┌─────────────┐
+Request →  │ validate()  │───✔───┐
+            └─────────────┘       │
+           ┌─────────────┐        │
+           │ transform() │───✔───┐│
+           └─────────────┘       ││
+           ┌─────────────┐       ││
+           │ persist()   │───✔───┘│
+           └─────────────┘        │
+           ┌─────────────┐        │
+           │ response()  │───✔────┘
+           └─────────────┘
+                   ↓
+              Result / Err
+```
+
+---
+
+## 🪄 トレースの保存仕様
+
+* `TRACES`: 最新200件のリクエスト履歴を保持（メモリリングバッファ）
+* FastAPI `/traces` から確認可能
+* ワーカーごとに独立（Uvicornマルチワーカー時は共有されない）
+* 永続化が必要な場合は SQLite などに置き換え可能
+
+---
+
+## 🧰 今後の拡張例
+
+* ページング付き検索線（`GET /items?offset&limit`）
+* 外部API呼び出しを含む複線構成（リトライ・フォールバック）
+* Result型を汎用ライブラリ化（例：`rop.py` モジュール）
+* /traces をWebSocket化してリアルタイム更新
+
+---
+
+## 👩‍💻 作者メモ
+
+このプロジェクトは、**FastAPIでの業務フローを「線路思考」で設計する練習用**です。
+「成功は線路を進み、失敗は副線に逸れる」という概念を明示化することで、
+例外乱発やif地獄を回避し、**読みやすく・テストしやすい**コードを目指しています。
+
+---
+
+## 🪄 サンプル出力
+
+```
+[7a4c2b11] 🚦 START PUT /items/2
+[7a4c2b11]  ┌─ validate_id ── exists ── validate ── transform ── persist ── response
+[7a4c2b11]  ├─ ✔ ── ✔ ── ✔ ── ✔ ── ✔ ── ✔
+[7a4c2b11]  └─ [SUCCESS] (11.9ms)
+```
+
+---
+
+## 📜 ライセンス
+
+MIT License
+

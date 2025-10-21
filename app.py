@@ -1,15 +1,34 @@
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable, Generic, TypeVar, Union, Awaitable, Optional, List
-from fastapi import FastAPI, Depends, HTTPException
+from fastapi import FastAPI, Depends, HTTPException, Query
 from pydantic import BaseModel, field_validator
 from sqlalchemy import String, Integer, select
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 import logging, time
 from uuid import uuid4
+from collections import deque
+from typing import Deque, List, Optional
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
+
+# === トレース保存（最新200件リングバッファ） ===
+TRACES: Deque[dict] = deque(maxlen=200)
+
+# === Swagger用の出力モデル ===
+class TraceStepOut(BaseModel):
+    name: str
+    status: str   # "ok" or "err"
+    message: Optional[str] = None
+
+class TraceRecordOut(BaseModel):
+    rid: str
+    route: str
+    steps: List[TraceStepOut]
+    status: str         # "SUCCESS" | "FAIL"
+    duration_ms: float
+    started_at: float   # epoch秒
 
 class RailTracer:
     def __init__(self, route: str):
@@ -27,6 +46,22 @@ class RailTracer:
     def err(self, name: str, msg: str):
         self.steps.append((name, "err", msg))
 
+    def _compute_status(self) -> str:
+        return "FAIL" if any(st == "err" for _, st, _ in self.steps) else "SUCCESS"
+
+    def _duration_ms(self) -> float:
+        return (time.time() - self.t0) * 1000.0
+
+    def to_record(self) -> dict:
+        return {
+            "rid": self.rid,
+            "route": self.route,
+            "steps": [{"name": n, "status": st, "message": (m or None)} for (n, st, m) in self.steps],
+            "status": self._compute_status(),
+            "duration_ms": round(self._duration_ms(), 1),
+            "started_at": self.t0,
+        }
+
     def render(self):
         names = [n for (n, _, _) in self.steps]
         line = " ┌─ " + " ── ".join(names)
@@ -39,13 +74,15 @@ class RailTracer:
                 marks.append(f"✘ {msg}")
                 stopped = True
                 break
-        mark_line = " ├─ " + " ── ".join(marks)
+        mark_line = " ├─ " + " ── ".join(marks) if marks else " ├─"
         end = "SUCCESS" if not stopped and self.steps and self.steps[-1][1] == "ok" else "FAIL"
-        dur = f"{(time.time()-self.t0)*1000:.1f}ms"
+        dur = f"{self._duration_ms():.1f}ms"
         tail = f" └─ [{end}] ({dur})"
         logging.info(f"[{self.rid}] {line}")
         logging.info(f"[{self.rid}] {mark_line}")
         logging.info(f"[{self.rid}] {tail}")
+        # ★ ここで保存（Swaggerから見れるようにする）
+        TRACES.append(self.to_record())
 
 # =========================
 # 0) インフラ（DBセットアップ）
@@ -395,3 +432,20 @@ async def delete_item(item_id: int, session: AsyncSession = Depends(get_session)
     msg = result.error
     status = 404 if "not found" in msg else (422 if "validation" in msg else 500)
     raise HTTPException(status_code=status, detail=msg)
+
+@app.get("/traces", response_model=List[TraceRecordOut])
+async def list_traces(limit: int = Query(50, ge=1, le=200), route: Optional[str] = None):
+    # 新しい順で返す
+    items = list(TRACES)[-limit:]
+    if route:
+        items = [r for r in items if r["route"].startswith(route)]
+    # 新しい順に並べ替え
+    items = list(reversed(items))
+    return items
+
+@app.get("/traces/{rid}", response_model=TraceRecordOut)
+async def get_trace(rid: str):
+    for rec in reversed(TRACES):
+        if rec["rid"] == rid:
+            return rec
+    raise HTTPException(status_code=404, detail="trace not found")
