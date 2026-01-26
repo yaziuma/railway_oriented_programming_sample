@@ -12,6 +12,8 @@ Python / FastAPI 上で実装したサンプルです。
 
 | 機能 | 内容 |
 |------|------|
+| **🎨 ビジュアライゼーション** | **Jinja2 + HTMXによるインタラクティブUI** |
+| GET `/` | **リアルタイムダッシュボード（画面上からAPI実行可能）** |
 | POST `/items` | 新規登録（ID重複や業務ルールチェック含む） |
 | PUT `/items/{id}` | 既存データの更新（業務ルール制約） |
 | DELETE `/items/{id}` | データ削除（存在しない場合は404） |
@@ -45,6 +47,10 @@ src/
 ├── tracer.py          # 線路トレーサー・ログ出力
 ├── steps.py           # ステップ関数（validate/transform/persist）
 └── pipelines.py       # パイプライン（線路の結合）
+templates/              # Jinja2テンプレート
+├── index.html         # メインダッシュボード
+└── traces_list.html   # トレース一覧（HTMXパーシャル）
+static/                 # 静的ファイル（現在未使用）
 ```
 
 ---
@@ -64,7 +70,22 @@ uv sync
 uvicorn app:app --reload
 ```
 
-起動後、Swagger UI にアクセス：
+起動後、以下のURLにアクセス：
+
+### 🎨 ビジュアライゼーション画面（推奨）
+
+```
+http://127.0.0.1:8000/
+```
+
+**機能:**
+- 📊 リアルタイムトレース表示（3秒ごとに自動更新）
+- 🚀 画面上からAPI実行（POST/PUT/DELETE）
+- ✓/✗ 成功・失敗条件の明示
+- 🎯 各ステップの線路ビジュアライゼーション
+- 💡 Railway Oriented Programming の概念説明
+
+### 📝 Swagger UI（API仕様確認）
 
 ```
 http://127.0.0.1:8000/docs
@@ -99,7 +120,54 @@ http://127.0.0.1:8000/docs
 
 ---
 
-## 🧪 動作確認例
+## 🎨 ビジュアライゼーション画面の使い方
+
+### 画面構成
+
+1. **概要パネル**
+   - Railway Oriented Programming の基本概念
+   - 処理フロー（validate → transform → persist → response）
+   - トレース機能の説明
+
+2. **API実行パネル**
+   - **POST（新規作成）**: IDとsuccess_failureを指定して新規作成
+   - **PUT（更新）**: 既存アイテムのsuccess_failureを更新
+   - **DELETE（削除）**: 指定IDのアイテムを削除
+   - 各フォームに成功・失敗条件を明記
+
+3. **トレース表示パネル**
+   - リアルタイムで実行トレースを表示（3秒ごとに自動更新）
+   - 各ステップの成功(✓)/失敗(✗)を視覚化
+   - エラーメッセージの詳細表示
+
+### 使用例
+
+#### ステップ1: 成功パターンを試す
+1. POST フォームで `ID: 1`, `success_failure: true` を入力して実行
+2. 下部のトレースに以下のような線路図が表示される：
+   ```
+   validate ── transform ── persist ── response
+      ✔    ──    ✔    ──    ✔    ──    ✔
+   ```
+3. 緑色の SUCCESS バッジが表示される
+
+#### ステップ2: ビジネスルール失敗を試す
+1. POST フォームで `ID: 2`, `success_failure: false` を入力して実行
+2. トレースに以下のような線路図が表示される：
+   ```
+   validate ── transform
+      ✔    ──    ✗
+   ```
+3. 赤色の FAIL バッジと「business rule failed」のエラーメッセージが表示される
+
+#### ステップ3: ID重複エラーを試す
+1. POST フォームで `ID: 1`, `success_failure: true` を再度実行
+2. トレースに persist ステップでの失敗が表示される
+3. エラーメッセージ「id already exists」が表示される
+
+---
+
+## 🧪 動作確認例（curl コマンド）
 
 ### ✅ POST 成功
 

@@ -1,5 +1,8 @@
 from typing import List, Optional
-from fastapi import FastAPI, Depends, HTTPException, Query
+from fastapi import FastAPI, Depends, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
 from sqlalchemy import select, delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -9,11 +12,32 @@ from .tracer import RailTracer, TRACES, TraceRecordOut
 from .pipelines import pipeline_create, pipeline_update, pipeline_delete
 
 app = FastAPI()
+app.mount("/static", StaticFiles(directory="static"), name="static")
+templates = Jinja2Templates(directory="templates")
 
 @app.on_event("startup")
 async def on_startup():
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+
+@app.get("/", response_class=HTMLResponse)
+async def dashboard(request: Request):
+    """
+    Railway Oriented Programming ビジュアライゼーションダッシュボード
+    """
+    return templates.TemplateResponse("index.html", {"request": request})
+
+@app.get("/ui/traces", response_class=HTMLResponse)
+async def ui_traces(request: Request, limit: int = Query(20, ge=1, le=50)):
+    """
+    HTMXでトレース一覧を部分的に取得
+    """
+    items = list(TRACES)[-limit:]
+    items = list(reversed(items))
+    return templates.TemplateResponse("traces_list.html", {
+        "request": request,
+        "traces": items
+    })
 
 @app.get("/health")
 async def health():
